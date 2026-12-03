@@ -1,0 +1,17 @@
+# Rust & Release build outputs
+/target/
+/target_dist/
+/dist/
+**/*.rs.bk
+*.pdb
+
+# Third-party installer binaries (fetched automatically by installer/build_release.ps1)
+installer/deps/
+
+# OS, IDE & local runtime artifacts
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+exported_yamdcc_v2.xml
+ec_dump.json

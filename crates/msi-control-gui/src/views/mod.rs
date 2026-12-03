@@ -1,0 +1,12 @@
+pub mod automation;
+pub mod boost_popup;
+pub mod dashboard;
+pub mod display_rgb;
+pub mod ec_inspector;
+pub mod fans;
+pub mod gaming;
+pub mod hardware;
+pub mod hud_overlay;
+pub mod overlay_settings;
+pub mod performance;
+pub mod settings;

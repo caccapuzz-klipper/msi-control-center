@@ -1,0 +1,19 @@
+[package]
+name = "msi-control-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+msi-ec-core = { path = "../msi-ec-core" }
+eframe.workspace = true
+tray-icon.workspace = true
+global-hotkey.workspace = true
+sysinfo.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+chrono.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

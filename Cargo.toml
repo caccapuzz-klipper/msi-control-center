@@ -1,0 +1,61 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/msi-ec-core",
+    "crates/msi-control-gui",
+    "crates/msi-control-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["Marco"]
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+quick-xml = { version = "0.37", features = ["serialize"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+chrono = { version = "0.4", features = ["serde"] }
+sysinfo = "0.33"
+nvml-wrapper = "0.10"
+hidapi = "2.6"
+eframe = { version = "0.31", default-features = true }
+tray-icon = "0.19"
+global-hotkey = "0.6"
+clap = { version = "4.5", features = ["derive"] }
+directories = "6.0"
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_System_Performance",
+    "Win32_System_IO",
+    "Win32_Storage_FileSystem",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Services",
+    "Win32_System_Power",
+    "Win32_System_SystemInformation",
+    "Win32_System_Memory",
+    "Win32_System_Wmi",
+    "Win32_System_Com",
+    "Win32_System_Variant",
+    "Win32_System_Diagnostics_Etw",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_ColorSystem",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_Devices_DeviceAndDriverInstallation",
+] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = 3
