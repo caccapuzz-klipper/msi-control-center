@@ -201,6 +201,10 @@ pub struct TelemetrySnapshot {
     pub webcam_enabled: Option<bool>,
     pub webcam_locked: Option<bool>,
     pub kbd_backlight_level: Option<u8>,
+    /// `true` se in questo campione almeno una lettura EC è fallita: i valori EC sono gli ultimi
+    /// validi, non letture fresche (es. durante la pausa di sicurezza dopo un timeout).
+    #[serde(default)]
+    pub ec_stale: bool,
 
     // Sensori extra di sistema (sysinfo)
     pub cpu_usage_pct: f32,

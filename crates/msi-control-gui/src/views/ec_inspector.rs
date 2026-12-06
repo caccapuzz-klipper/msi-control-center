@@ -58,8 +58,13 @@ pub fn draw_ec_inspector(
                 }
             }
             ui.add_enabled_ui(!st.read_only, |ui| {
-                ui.checkbox(&mut state.expert_write, "Modalità Esperto (Abilita Scrittura Byte)")
-                    .on_disabled_hover_text("Modalità Sola Lettura attiva: la scrittura sull'EC è bloccata.");
+                if ui
+                    .checkbox(&mut state.expert_write, "Modalità Esperto (Abilita Scrittura Byte)")
+                    .on_disabled_hover_text("Modalità Sola Lettura attiva: la scrittura sull'EC è bloccata.")
+                    .changed()
+                {
+                    state.write_error = None;
+                }
             });
         });
         if st.ec_dump_256.iter().all(|&b| b == 0) {
@@ -123,6 +128,7 @@ pub fn draw_ec_inspector(
                         if resp.clicked() {
                             state.selected_reg = reg;
                             state.write_hex = format!("{val:02X}");
+                            state.write_error = None;
                         }
                         if let Some(desc) = known_msi_reg_desc(reg) {
                             resp.on_hover_text(format!("0x{reg:02X}: {desc}"));
@@ -151,7 +157,9 @@ pub fn draw_ec_inspector(
             ui.horizontal(|ui| {
                 ui.label(format!("Registro selezionato: 0x{:02X}", state.selected_reg));
                 ui.label("Valore Hex:");
-                ui.add(egui::TextEdit::singleline(&mut state.write_hex).desired_width(48.0));
+                if ui.add(egui::TextEdit::singleline(&mut state.write_hex).desired_width(48.0)).changed() {
+                    state.write_error = None;
+                }
                 if ui.button("Scrivi Byte").clicked() {
                     let raw = state.write_hex.trim();
                     let raw = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")).unwrap_or(raw);

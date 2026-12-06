@@ -24,6 +24,38 @@ pub struct FanViewState {
     pub drafts: HashMap<(bool, usize), Thresholds>,
     /// Profilo (gpu, indice) in attesa di conferma eliminazione.
     pub pending_delete: Option<(bool, usize)>,
+    /// Curve inviate all'EC in attesa dell'esito dal worker, per ventola (`true` = GPU):
+    /// (id scrittura, indice profilo, curva). Finiscono in `cfg` solo se quella scrittura riesce.
+    pub pending_writes: HashMap<bool, (u64, usize, Thresholds)>,
+    /// Ultimo id usato per `WriteFanProfile` (0 = scrittura senza esito da seguire).
+    pub last_write_id: u64,
+    /// Motivo per cui l'ultima applicazione non è andata a buon fine.
+    pub apply_error: Option<String>,
+}
+
+/// Dopo l'eliminazione del profilo `removed`, aggiorna i riferimenti per indice (scenari AC/Batteria,
+/// regole, Gaming Boost, giochi) così continuano a puntare allo stesso profilo.
+fn remap_profile_refs(cfg: &mut AppConfig, removed: usize) {
+    let fix = |r: &mut usize| {
+        if *r > removed {
+            *r -= 1;
+        } else if *r == removed {
+            *r = 0;
+        }
+    };
+    fix(&mut cfg.smart_scenario.ac_profile_index);
+    fix(&mut cfg.smart_scenario.battery_profile_index);
+    fix(&mut cfg.game_booster.ec_fan_profile_index);
+    for rule in &mut cfg.smart_scenario.game_rules {
+        fix(&mut rule.profile_index);
+    }
+    for g in &mut cfg.game_booster.games {
+        g.custom_fan_profile = match g.custom_fan_profile {
+            Some(r) if r == removed => None,
+            Some(r) if r > removed => Some(r - 1),
+            other => other,
+        };
+    }
 }
 
 pub fn draw_fans(
@@ -94,6 +126,51 @@ pub fn draw_fans(
     let mut add_max_cooling = false;
     let mut need_worker_sync = false;
 
+    // Esito delle scritture curve: la bozza entra in `cfg` solo se l'EC ha accettato la curva.
+    for gpu in [false, true] {
+        let Some(&(id, idx, thr)) = state.pending_writes.get(&gpu) else {
+            continue;
+        };
+        let Some(&(_, ok)) = st.fan_write_results.iter().find(|(rid, _)| *rid == id) else {
+            continue;
+        };
+        state.pending_writes.remove(&gpu);
+        {
+            let profiles = if gpu { &mut cfg.gpu_profiles } else { &mut cfg.cpu_profiles };
+            if ok && idx < profiles.len() {
+                profiles[idx].thresholds = thr;
+                if state.drafts.get(&(gpu, idx)) == Some(&thr) {
+                    state.drafts.remove(&(gpu, idx));
+                }
+                need_worker_sync = true;
+            } else if !ok {
+                state.apply_error = Some(format!(
+                    "La curva {} non è stata applicata (vedi errore in alto): le modifiche restano da applicare.",
+                    if gpu { "GPU" } else { "CPU" }
+                ));
+            }
+        }
+    }
+
+    // Curva letta dall'EC: va alla ventola effettivamente letta, non alla scheda aperta ora.
+    if st.read_back_seq != state.last_applied_read_seq {
+        state.last_applied_read_seq = st.read_back_seq;
+        let gpu = st.read_back_last_gpu;
+        let maybe_read = if gpu { &st.read_back_gpu_profile } else { &st.read_back_cpu_profile };
+        if let Some(read_p) = maybe_read {
+            let (profiles, idx) = if gpu {
+                (&mut cfg.gpu_profiles, cfg.active_gpu_profile)
+            } else {
+                (&mut cfg.cpu_profiles, cfg.active_cpu_profile)
+            };
+            let mut sanitized = read_p.clone();
+            sanitize_profile_thresholds(&mut sanitized, st.spec.max_fan_speed);
+            profiles[idx].thresholds = sanitized.thresholds;
+            state.drafts.remove(&(gpu, idx));
+            need_worker_sync = true;
+        }
+    }
+
     bento_card(p, None).show(ui, |ui| {
         {
             let profiles = if is_gpu {
@@ -107,38 +184,23 @@ pub fn draw_fans(
                 &mut cfg.active_cpu_profile
             };
 
-            if st.read_back_seq != state.last_applied_read_seq {
-                state.last_applied_read_seq = st.read_back_seq;
-                let maybe_read = if is_gpu {
-                    &st.read_back_gpu_profile
-                } else {
-                    &st.read_back_cpu_profile
-                };
-                if let Some(read_p) = maybe_read {
-                    let mut sanitized = read_p.clone();
-                    sanitize_profile_thresholds(&mut sanitized, st.spec.max_fan_speed);
-                    profiles[*sel_idx].thresholds = sanitized.thresholds;
-                    state.drafts.remove(&(is_gpu, *sel_idx));
-                }
-            }
-
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new("Profilo:").strong().color(p.text_secondary));
-                for (i, prof) in profiles.iter().enumerate() {
-                    let hint = if ro {
-                        "Mostra questo profilo (Sola Lettura: nessuna scrittura sull'EC)."
-                    } else {
-                        "Attiva subito questo profilo sull'EC (imposta Fan Mode Advanced)."
-                    };
-                    if segmented_button(ui, *sel_idx == i, &prof.name, p.crimson, p)
-                        .on_hover_text(hint)
-                        .clicked()
-                    {
-                        *sel_idx = i;
-                        clicked_profile_idx = Some(i);
-                        state.dragging_idx = None;
+                // In Sola Lettura il cambio profilo è bloccato: cambierebbe il profilo attivo salvato,
+                // che verrebbe poi scritto sull'EC all'avvio o dopo lo standby.
+                ui.add_enabled_ui(!ro, |ui| {
+                    for (i, prof) in profiles.iter().enumerate() {
+                        if segmented_button(ui, *sel_idx == i, &prof.name, p.crimson, p)
+                            .on_hover_text("Attiva subito questo profilo sull'EC (imposta Fan Mode Advanced).")
+                            .on_disabled_hover_text(READ_ONLY_HINT)
+                            .clicked()
+                        {
+                            *sel_idx = i;
+                            clicked_profile_idx = Some(i);
+                            state.dragging_idx = None;
+                        }
                     }
-                }
+                });
 
                 if !profiles.iter().any(|pr| pr.name == "Max Cooling")
                     && ui.button("+ Aggiungi Max Cooling").clicked()
@@ -175,7 +237,9 @@ pub fn draw_fans(
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if state.drafts.contains_key(&(is_gpu, *sel_idx)) {
+                    if state.pending_writes.get(&is_gpu).is_some_and(|(_, i, _)| *i == *sel_idx) {
+                        badge(ui, "Applicazione in corso…", p.cyan);
+                    } else if state.drafts.contains_key(&(is_gpu, *sel_idx)) {
                         badge(ui, "Modificato (premi Applica)", p.amber);
                     } else {
                         badge(ui, "Applicato", p.emerald);
@@ -209,8 +273,20 @@ pub fn draw_fans(
                         if *sel_idx >= profiles.len() {
                             *sel_idx = profiles.len() - 1;
                         }
-                        // Gli indici sono cambiati: le bozze di quel lato non sono più valide.
+                        let new_sel = *sel_idx;
+                        // Gli indici sono cambiati: le bozze e le scritture in attesa di quel lato non
+                        // sono più valide.
                         state.drafts.retain(|(g, _), _| *g != del_gpu);
+                        state.pending_writes.remove(&del_gpu);
+                        // Scenari, regole e giochi indicano il profilo con l'indice CPU (il worker trova
+                        // il profilo GPU per nome): vanno aggiornati solo se cambia l'elenco CPU.
+                        if !del_gpu {
+                            remap_profile_refs(cfg, del_idx);
+                        }
+                        // Il profilo che diventa attivo va anche scritto sull'EC, come un click.
+                        if del_gpu == is_gpu {
+                            clicked_profile_idx = Some(new_sel);
+                        }
                         need_worker_sync = true;
                     }
                     state.pending_delete = None;
@@ -275,10 +351,12 @@ pub fn draw_fans(
                     let _ = tx.send(WorkerCommand::WriteFanProfile {
                         profile: cpu_p,
                         gpu: false,
+                        id: 0,
                     });
                     let _ = tx.send(WorkerCommand::WriteFanProfile {
                         profile: gpu_p,
                         gpu: true,
+                        id: 0,
                     });
                 } else {
                     let p_to_write = if is_gpu {
@@ -289,6 +367,7 @@ pub fn draw_fans(
                     let _ = tx.send(WorkerCommand::WriteFanProfile {
                         profile: p_to_write,
                         gpu: is_gpu,
+                        id: 0,
                     });
                 }
             }
@@ -365,6 +444,9 @@ pub fn draw_fans(
             if let Err(e) = &val_res {
                 ui.label(egui::RichText::new(format!("Attenzione: {e}")).color(p.amber));
             }
+            if let Some(err) = &state.apply_error {
+                ui.label(egui::RichText::new(err).color(p.amber));
+            }
 
             ui.horizontal_wrapped(|ui| {
                 let apply_resp = ui.add_enabled(
@@ -393,6 +475,7 @@ pub fn draw_fans(
                 {
                     state.drafts.remove(&key);
                     state.dragging_idx = None;
+                    state.apply_error = None;
                 }
 
                 if ui
@@ -443,29 +526,43 @@ pub fn draw_fans(
         }
 
         if apply_now {
-            if cfg.fan_mode != FanMode::Advanced || active_fm != FanMode::Advanced {
-                cfg.fan_mode = FanMode::Advanced;
-                let _ = tx.send(WorkerCommand::SetFanMode(FanMode::Advanced));
-            }
             let linked = cfg.link_cpu_gpu_profiles && st.spec.has_dgpu_fan;
-            let mut to_write: Vec<bool> = if linked { vec![false, true] } else { vec![is_gpu] };
-            to_write.dedup();
-            for gpu in to_write {
+            let sides: &[bool] = if linked { &[false, true] } else { std::slice::from_ref(&is_gpu) };
+            // Ogni curva da scrivere (anche la bozza dell'altra ventola, se collegate) viene validata;
+            // `cfg` cambia solo quando il worker conferma la scrittura (vedi `fan_write_ack`).
+            let mut writes: Vec<(bool, usize, FanProfile)> = Vec::new();
+            let mut invalid: Option<String> = None;
+            for &gpu in sides {
                 let idx = if gpu { cfg.active_gpu_profile } else { cfg.active_cpu_profile };
-                let profile = if gpu {
-                    &mut cfg.gpu_profiles[idx]
-                } else {
-                    &mut cfg.cpu_profiles[idx]
-                };
-                if let Some(d) = state.drafts.remove(&(gpu, idx)) {
-                    profile.thresholds = d;
+                let mut prof = if gpu { cfg.gpu_profiles[idx].clone() } else { cfg.cpu_profiles[idx].clone() };
+                if let Some(d) = state.drafts.get(&(gpu, idx)) {
+                    prof.thresholds = *d;
                 }
-                let _ = tx.send(WorkerCommand::WriteFanProfile {
-                    profile: profile.clone(),
-                    gpu,
-                });
+                if let Err(e) = validate_fan_profile(&prof, st.spec.max_fan_speed, cfg.allow_risky_cooling) {
+                    invalid = Some(format!(
+                        "Curva {} non valida, nulla è stato scritto: {e}",
+                        if gpu { "GPU" } else { "CPU" }
+                    ));
+                    break;
+                }
+                writes.push((gpu, idx, prof));
             }
-            need_worker_sync = true;
+            if let Some(msg) = invalid {
+                state.apply_error = Some(msg);
+            } else {
+                state.apply_error = None;
+                if cfg.fan_mode != FanMode::Advanced || active_fm != FanMode::Advanced {
+                    cfg.fan_mode = FanMode::Advanced;
+                    let _ = tx.send(WorkerCommand::SetFanMode(FanMode::Advanced));
+                }
+                for (gpu, idx, profile) in writes {
+                    state.last_write_id += 1;
+                    let id = state.last_write_id;
+                    // Un'eventuale scrittura precedente ancora in attesa viene sostituita: conta l'ultima.
+                    state.pending_writes.insert(gpu, (id, idx, profile.thresholds));
+                    let _ = tx.send(WorkerCommand::WriteFanProfile { profile, gpu, id });
+                }
+            }
         }
 
         if need_worker_sync {

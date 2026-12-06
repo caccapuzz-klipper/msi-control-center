@@ -43,7 +43,8 @@ pub enum WorkerCommand {
     SetPerfMode(PerfMode),
     SetFanMode(FanMode),
     SetChargeLimit(u8),
-    WriteFanProfile { profile: FanProfile, gpu: bool },
+    /// `id` != 0: l'esito viene pubblicato in `fan_write_results` con lo stesso id.
+    WriteFanProfile { profile: FanProfile, gpu: bool, id: u64 },
     ReadFanProfile { gpu: bool },
     SetFnWinSwap(bool),
     SetWebcam { enabled: bool, locked: bool },
@@ -107,6 +108,14 @@ pub struct SharedRuntimeState {
     pub active_cpu_profile_override: Option<usize>,
     pub active_gpu_profile_override: Option<usize>,
     pub perf_mode_override: Option<PerfMode>,
+    /// Backend confermato dal worker dopo un `SwitchBackend` riuscito (la GUI lo salva nel config).
+    pub backend_override: Option<BackendKind>,
+    /// Ventola dell'ultima lettura curva (`ReadFanProfile`): `true` = GPU.
+    pub read_back_last_gpu: bool,
+    /// Esiti delle ultime `WriteFanProfile` con id: (id, riuscita). Tenuti gli ultimi
+    /// `FAN_WRITE_RESULTS_KEPT`, così la GUI ritrova l'esito della propria scrittura anche se
+    /// nel frattempo ne sono arrivate altre.
+    pub fan_write_results: std::collections::VecDeque<(u64, bool)>,
 }
 
 pub fn spawn_worker(
@@ -156,6 +165,9 @@ pub fn spawn_worker(
         active_cpu_profile_override: None,
         active_gpu_profile_override: None,
         perf_mode_override: None,
+        backend_override: None,
+        read_back_last_gpu: false,
+        fan_write_results: std::collections::VecDeque::new(),
     }));
 
     let apply_startup_conflicts_empty = shared
@@ -180,12 +192,21 @@ pub fn spawn_worker(
                 && ctrl.is_direct_ec()
                 && apply_startup_conflicts_empty;
             let mut last_tick = Instant::now();
+            // Riapplicazione dopo lo standby, rimandata finché l'EC non ha finito di gestire il risveglio.
+            let mut wake_apply_at: Option<Instant> = None;
             let mut last_snap = TelemetrySnapshot::default();
             let mut last_proc_scan = Instant::now() - Duration::from_secs(5);
             let mut last_scenario_reason: Option<String> = None;
             let mut sys_procs = sysinfo::System::new();
             let mut saved_boost: Option<SavedPreBoostState> = None;
             let mut active_boost = GameBoostStatus::default();
+            // Momento in cui il Thermal Watchdog ha acceso il Cooler Boost. `Some` solo se è stato il
+            // watchdog ad accenderlo: così lo spegne quando la temperatura rientra, senza mai toccare un
+            // Cooler Boost acceso dall'utente (pulsante, tray, hotkey) o dal Gaming Boost.
+            let mut watchdog_cb_since: Option<Instant> = None;
+            // `true` dopo un tentativo fallito di accendere il Cooler Boost (EC non disponibile):
+            // il watchdog riprova a ogni campione e avvisa una sola volta.
+            let mut watchdog_engage_failed = false;
             trim_current_process_memory();
 
             loop {
@@ -213,7 +234,8 @@ pub fn spawn_worker(
                             if let Some(logger) = csv_logger.take() {
                                 let _ = logger.finish();
                             }
-                            if disable_cooler_boost && !ctrl.read_only {
+                            // Un Cooler Boost acceso dal watchdog non deve sopravvivere all'app.
+                            if (disable_cooler_boost || watchdog_cb_since.is_some()) && !ctrl.read_only {
                                 let _ = ctrl.set_cooler_boost(false);
                             }
                             let _ = ack.send(());
@@ -290,6 +312,14 @@ pub fn spawn_worker(
                             if matches!(other, WorkerCommand::ApplyRgb(_)) {
                                 last_rgb_thermal_color = None;
                             }
+                            if matches!(other, WorkerCommand::SetCoolerBoost(_)) {
+                                // Comando esplicito dell'utente: da qui in poi il Cooler Boost è suo.
+                                watchdog_cb_since = None;
+                            }
+                            let cb_request = match other {
+                                WorkerCommand::SetCoolerBoost(on) => Some(on),
+                                _ => None,
+                            };
                             handle_command(
                                 other,
                                 &mut ctrl,
@@ -297,13 +327,22 @@ pub fn spawn_worker(
                                 &mut csv_logger,
                                 &shared_clone,
                             );
+                            // Scrittura riuscita (handle_command aggiorna subito lo stato): la telemetria
+                            // deve ripartire da qui se la prossima lettura EC fallisce.
+                            if let Some(on) = cb_request
+                                && shared_clone.read().is_ok_and(|st| {
+                                    st.snapshot.cooler_boost == on && st.last_error.is_none()
+                                })
+                            {
+                                agg.note_cooler_boost(on);
+                            }
                         }
                     }
                     agg.force_slow_refresh();
                     last_tick = Instant::now() - Duration::from_secs(10);
                 }
 
-                if startup_apply_pending && startup_time.elapsed() >= Duration::from_secs(4) {
+                if startup_apply_pending && startup_time.elapsed() >= EC_STARTUP_APPLY_DELAY {
                     startup_apply_pending = false;
                     apply_config_to_ec(&ctrl, &cfg, &shared_clone);
                     if cfg.modules.rgb_keyboard {
@@ -319,8 +358,14 @@ pub fn spawn_worker(
                 }
 
                 if wake_flag.swap(false, Ordering::SeqCst) && cfg.reapply_on_wake && !ctrl.read_only {
-                    apply_config_to_ec(&ctrl, &cfg, &shared_clone);
-                    agg.force_slow_refresh();
+                    wake_apply_at = Some(Instant::now() + EC_WAKE_APPLY_DELAY);
+                }
+                if wake_apply_at.is_some_and(|at| Instant::now() >= at) {
+                    wake_apply_at = None;
+                    if cfg.reapply_on_wake && !ctrl.read_only {
+                        apply_config_to_ec(&ctrl, &cfg, &shared_clone);
+                        agg.force_slow_refresh();
+                    }
                 }
 
                 let need_proc_scan = cfg.modules.smart_scenario
@@ -328,7 +373,7 @@ pub fn spawn_worker(
                 let is_vis = window_visible.load(Ordering::Relaxed);
                 let ui_needs_ec = (is_vis || cfg.hud.visible) && cfg.ec_live_polling;
                 let poll_ms = if ui_needs_ec {
-                    cfg.poll_interval_ms.clamp(1500, 5000)
+                    cfg.poll_interval_ms.clamp(EC_MIN_POLL_MS, 5000)
                 } else {
                     3000
                 };
@@ -349,15 +394,74 @@ pub fn spawn_worker(
                     last_snap = snap.clone();
 
                     // Thermal Watchdog opzionale
-                    if cfg.modules.power_extras
+                    let watchdog_on = cfg.modules.power_extras
                         && cfg.power_extras.thermal_watchdog_enabled
-                        && cfg.power_extras.watchdog_auto_cooler_boost
+                        && cfg.power_extras.watchdog_auto_cooler_boost;
+                    if let Some(since) = watchdog_cb_since {
+                        // Solo una lettura EC riuscita prova che qualcuno l'ha spento: durante la pausa
+                        // di sicurezza `cooler_boost` è l'ultimo valore noto, non una lettura fresca.
+                        if ui_needs_ec && !snap.ec_stale && !snap.cooler_boost {
+                            // Lettura EC aggiornata: qualcuno (es. tasto fisico) l'ha già spento.
+                            watchdog_cb_since = None;
+                        } else {
+                            let hottest = snap.cpu_temp_c.max(snap.gpu_temp_c);
+                            let cooled = snap.cpu_temp_c > 0
+                                && hottest.saturating_add(WATCHDOG_RELEASE_HYSTERESIS_C)
+                                    < cfg.power_extras.watchdog_temp_c;
+                            let min_on_elapsed = since.elapsed() >= WATCHDOG_MIN_ON;
+                            // Il Gaming Boost con "Cooler Boost" attivo lo vuole acceso: non rilasciare.
+                            let boost_wants_cb =
+                                active_boost.active && cfg.game_booster.ec_cooler_boost;
+                            let release = !boost_wants_cb
+                                && (!watchdog_on || (cooled && min_on_elapsed));
+                            if release && !ctrl.read_only {
+                                let r = ctrl.set_cooler_boost(false);
+                                if r.is_ok() {
+                                    watchdog_cb_since = None;
+                                    snap.cooler_boost = false;
+                                    if let Ok(mut st) = shared_clone.write() {
+                                        st.last_status = format!(
+                                            "Watchdog: temperatura rientrata ({hottest}°C), Cooler Boost disattivato"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    } else if watchdog_on
                         && snap.thermal_throttling_risk
                         && !snap.cooler_boost
                         && !ctrl.read_only
                     {
-                        let _ = ctrl.set_cooler_boost(true);
-                        snap.cooler_boost = true;
+                        match ctrl.set_cooler_boost(true) {
+                            Ok(()) => {
+                                snap.cooler_boost = true;
+                                watchdog_cb_since = Some(Instant::now());
+                                let had_failed = std::mem::take(&mut watchdog_engage_failed);
+                                if let Ok(mut st) = shared_clone.write() {
+                                    if had_failed {
+                                        st.last_error = None;
+                                    }
+                                    st.last_status = format!(
+                                        "Watchdog: soglia {}°C superata, Cooler Boost attivato",
+                                        cfg.power_extras.watchdog_temp_c
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                // Si riprova al prossimo campione (la condizione viene ricontrollata).
+                                if !watchdog_engage_failed {
+                                    watchdog_engage_failed = true;
+                                    if let Ok(mut st) = shared_clone.write() {
+                                        st.last_error = Some(format!(
+                                            "Watchdog: soglia {}°C superata ma il Cooler Boost non si è attivato ({e}). Nuovo tentativo in corso…",
+                                            cfg.power_extras.watchdog_temp_c
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    } else if !snap.thermal_throttling_risk {
+                        watchdog_engage_failed = false;
                     }
 
                     // Modulo FPS/Frametime reale via ETW DXGI (attivo solo se `fps_etw` è abilitato)
@@ -447,7 +551,7 @@ pub fn spawn_worker(
                                         let _ = ctrl.write_fan_profile(p, false);
                                     }
                                     if ctrl.spec.has_dgpu_fan
-                                        && let Some(p) = cfg.gpu_profiles.get(dec.profile_index)
+                                        && let Some(p) = gpu_profile_for_ref(&cfg, dec.profile_index)
                                     {
                                         let _ = ctrl.write_fan_profile(p, true);
                                     }
@@ -504,6 +608,46 @@ pub fn spawn_worker(
     (cmd_tx, has_new_sample, shared)
 }
 
+/// Il watchdog spegne il Cooler Boost solo quando la temperatura più alta è scesa di almeno
+/// questi gradi sotto la soglia (isteresi: evita accensioni/spegnimenti a raffica).
+const WATCHDOG_RELEASE_HYSTERESIS_C: u8 = 8;
+/// Tempo minimo di attivazione prima che il watchdog possa spegnerlo.
+const WATCHDOG_MIN_ON: Duration = Duration::from_secs(60);
+const FAN_WRITE_RESULTS_KEPT: usize = 16;
+/// Per i comandi dell'utente: se l'EC è occupato (ACPI.sys) o in pausa di sicurezza, si riprova
+/// fino a questo tempo invece di fallire al primo tentativo (un click = un'azione).
+const USER_EC_RETRY_FOR: Duration = Duration::from_secs(6);
+
+fn retry_while_ec_busy<T>(mut op: impl FnMut() -> msi_ec_core::Result<T>) -> msi_ec_core::Result<T> {
+    let start = Instant::now();
+    loop {
+        match op() {
+            Err(msi_ec_core::MsiError::EcTimeout { .. } | msi_ec_core::MsiError::Mutex(_))
+                if start.elapsed() < USER_EC_RETRY_FOR =>
+            {
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Scenari, regole e giochi indicano il profilo ventole con l'indice dell'elenco CPU (i menu mostrano
+/// i nomi CPU). Il profilo GPU corrispondente è quello con lo stesso nome; l'indice serve solo se
+/// non esiste. Così eliminare o aggiungere un profilo su un solo lato non sposta l'altro.
+fn gpu_profile_for_ref(cfg: &AppConfig, cpu_idx: usize) -> Option<&FanProfile> {
+    cfg.cpu_profiles
+        .get(cpu_idx)
+        .and_then(|c| cfg.gpu_profiles.iter().find(|g| g.name == c.name))
+        .or_else(|| cfg.gpu_profiles.get(cpu_idx))
+}
+/// L'EC è condiviso con BIOS e ACPI.sys, che dopo l'avvio e il risveglio lo usano molto
+/// (batteria, eventi SCI): le scritture dell'app aspettano che si calmi.
+const EC_STARTUP_APPLY_DELAY: Duration = Duration::from_secs(20);
+const EC_WAKE_APPLY_DELAY: Duration = Duration::from_secs(20);
+/// Intervallo minimo tra due letture dei sensori EC con la finestra aperta.
+const EC_MIN_POLL_MS: u64 = 2500;
+
 fn handle_command(
     cmd: WorkerCommand,
     ctrl: &mut MsiController,
@@ -536,12 +680,18 @@ fn handle_command(
             apply_config_to_ec(ctrl, cfg, shared);
         }
         WorkerCommand::SetCoolerBoost(on) => {
-            let r = ctrl.set_cooler_boost(on);
+            let r = retry_while_ec_busy(|| ctrl.set_cooler_boost(on));
+            if r.is_ok()
+                && let Ok(mut st) = shared.write()
+            {
+                // Il pulsante mostra subito il nuovo stato, senza aspettare la prossima lettura EC.
+                st.snapshot.cooler_boost = on;
+            }
             set_err(r, if on { "Cooler Boost ON" } else { "Cooler Boost OFF" });
         }
         WorkerCommand::SetPerfMode(m) => {
             cfg.perf_mode = m;
-            let r = ctrl.set_perf_mode(m);
+            let r = retry_while_ec_busy(|| ctrl.set_perf_mode(m));
             if r.is_ok()
                 && let Ok(mut st) = shared.write()
             {
@@ -551,16 +701,24 @@ fn handle_command(
         }
         WorkerCommand::SetFanMode(m) => {
             cfg.fan_mode = m;
-            let r = ctrl.set_fan_mode(m);
+            let r = retry_while_ec_busy(|| ctrl.set_fan_mode(m));
             set_err(r, &format!("Fan Mode: {m}"));
         }
         WorkerCommand::SetChargeLimit(pct) => {
             cfg.charge_limit_pct = pct;
-            let r = ctrl.set_charge_limit(pct);
+            let r = retry_while_ec_busy(|| ctrl.set_charge_limit(pct));
             set_err(r, &format!("Charge Limit: {pct}%"));
         }
-        WorkerCommand::WriteFanProfile { profile, gpu } => {
+        WorkerCommand::WriteFanProfile { profile, gpu, id } => {
             let r = ctrl.write_fan_profile(&profile, gpu);
+            if id != 0
+                && let Ok(mut st) = shared.write()
+            {
+                if st.fan_write_results.len() >= FAN_WRITE_RESULTS_KEPT {
+                    st.fan_write_results.pop_front();
+                }
+                st.fan_write_results.push_back((id, r.is_ok()));
+            }
             set_err(
                 r,
                 if gpu {
@@ -588,6 +746,7 @@ fn handle_command(
                         } else {
                             st.read_back_cpu_profile = Some(p);
                         }
+                        st.read_back_last_gpu = gpu;
                         st.read_back_seq = st.read_back_seq.wrapping_add(1);
                         st.last_status = "Curva letta dall'EC".into();
                         st.last_error = None;
@@ -649,6 +808,7 @@ fn handle_command(
                         st.stock_cpu_profile = ctrl.stock_cpu_profile.clone();
                         st.stock_gpu_profile = ctrl.stock_gpu_profile.clone();
                         st.last_status = format!("Backend cambiato: {}", ctrl.backend_name());
+                        st.backend_override = Some(kind);
                         st.last_error = None;
                     }
                 }
@@ -883,7 +1043,7 @@ fn activate_game_boost(
                 let _ = ctrl.write_fan_profile(p, false);
             }
             if ctrl.spec.has_dgpu_fan
-                && let Some(p) = cfg.gpu_profiles.get(prof_idx)
+                && let Some(p) = gpu_profile_for_ref(cfg, prof_idx)
             {
                 let _ = ctrl.write_fan_profile(p, true);
             }

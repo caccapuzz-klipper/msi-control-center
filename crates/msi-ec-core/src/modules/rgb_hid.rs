@@ -115,13 +115,30 @@ fn send_packet(dev: &HidDevice, pkt: &[u8; PACKET_SIZE]) -> Result<()> {
     Ok(())
 }
 
+/// Esponente gamma dei LED: i colori dell'interfaccia sono sRGB (pensati per un monitor), mentre il
+/// PWM dei LED è lineare. Senza conversione i canali a metà intensità risultano troppo forti e la
+/// tinta cambia (arancione → giallo, rosa → quasi bianco).
+const LED_GAMMA: f32 = 2.2;
+
+/// Converte un colore sRGB dell'interfaccia (con luminosità 0..100%, applicata come nell'anteprima)
+/// nei valori PWM da inviare ai LED della tastiera.
 fn scale_rgb(rgb: [u8; 3], brightness_pct: u8) -> [u8; 3] {
     let s = (brightness_pct.min(100) as f32) / 100.0;
-    [
-        (rgb[0] as f32 * s).round() as u8,
-        (rgb[1] as f32 * s).round() as u8,
-        (rgb[2] as f32 * s).round() as u8,
-    ]
+    rgb.map(|c| {
+        let v = (c as f32 / 255.0) * s;
+        (v.powf(LED_GAMMA) * 255.0).round() as u8
+    })
+}
+
+/// Durata di un ciclo degli effetti animati (Respiro, Onda) in centesimi di secondo, come la usa
+/// l'MCU della tastiera. Velocità UI 1..100 → ~7.5 s (lento) .. ~0.57 s (veloce).
+pub fn effect_speed_ticks(speed: u8) -> u16 {
+    ((101 - speed.clamp(1, 100)) as u16) * 7 + 50
+}
+
+/// Durata di un ciclo in secondi: l'anteprima nell'app deve usare questa per restare in sync.
+pub fn effect_cycle_secs(speed: u8) -> f32 {
+    effect_speed_ticks(speed) as f32 / 100.0
 }
 
 pub fn thermal_color_rgb(temp_c: u8) -> [u8; 3] {
@@ -146,8 +163,7 @@ fn send_rgb_sequence(
     cpu_temp_c: u8,
     save_to_flash: bool,
 ) -> Result<()> {
-    // Speed UI 1..100 -> ciclo 8.0s (lento) .. 0.6s (veloce) in centesimi di secondo
-    let speed_ticks = ((101 - cfg.speed.clamp(1, 100)) as u16) * 7 + 50;
+    let speed_ticks = effect_speed_ticks(cfg.speed);
     let z = [
         scale_rgb(cfg.zones[0], cfg.brightness),
         scale_rgb(cfg.zones[1], cfg.brightness),
@@ -258,4 +274,25 @@ fn apply_rgb_keyboard_inner(cfg: &RgbConfig, cpu_temp_c: u8, save_to_flash: bool
             "Nessuna interfaccia HID MSI 4-Zone (1462:1601) ha risposto al feature report 0x02".into(),
         )
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn led_gamma_keeps_extremes_and_darkens_midtones() {
+        assert_eq!(scale_rgb([0, 255, 128], 100), [0, 255, 56]);
+        assert_eq!(scale_rgb([255, 255, 255], 0), [0, 0, 0]);
+        // Arancione: il verde a metà deve scendere molto più del rosso, così la tinta resta arancione.
+        let [r, g, _] = scale_rgb([245, 158, 11], 100);
+        assert!(r > 220 && g < 90, "r={r} g={g}");
+    }
+
+    #[test]
+    fn effect_cycle_matches_keyboard_ticks() {
+        assert_eq!(effect_speed_ticks(1), 750);
+        assert_eq!(effect_speed_ticks(100), 57);
+        assert!((effect_cycle_secs(50) - 4.07).abs() < 0.001);
+    }
 }

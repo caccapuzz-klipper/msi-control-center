@@ -6,6 +6,9 @@ use msi_ec_core::modules::power_extras::CpuTurboMode;
 use msi_ec_core::{AppConfig, PerfMode};
 use std::sync::mpsc::Sender;
 
+/// Pausa dopo l'ultima modifica non trascinata (tastiera/click) prima di scrivere la soglia sull'EC.
+const CHARGE_COMMIT_DELAY_S: f64 = 0.8;
+
 const READ_ONLY_HINT: &str = "Modalità Sola Lettura attiva: disattivala in Impostazioni per scrivere sull'EC.";
 
 pub fn draw_performance(
@@ -90,21 +93,40 @@ pub fn draw_performance(
         // su un valore temporaneo e applica al rilascio, così config salvato ed EC non divergono.
         let applied_lim = cfg.charge_limit_pct;
         let draft_id = egui::Id::new("charge_limit_draft");
+        let idle_id = egui::Id::new("charge_limit_last_change");
         ui.add_enabled_ui(!ro, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Soglia massima di ricarica:");
                 let mut lim: u8 = ui.data(|d| d.get_temp(draft_id)).unwrap_or(applied_lim);
                 let resp = ui
                     .add(egui::Slider::new(&mut lim, 50..=100).suffix("%"))
-                    .on_hover_text("Rilascia il cursore per applicare la soglia.")
+                    .on_hover_text("Rilascia il cursore (o fermati con le frecce) per applicare la soglia.")
                     .on_disabled_hover_text(READ_ONLY_HINT);
-                let committed = resp.drag_stopped() || (resp.changed() && !resp.dragged());
+                // Le modifiche da tastiera (frecce) o da click non trascinato si applicano dopo una
+                // breve pausa o quando il cursore perde il focus: una sola scrittura EC, non una per tasto.
+                let now = ui.input(|i| i.time);
+                let has_draft = ui.data(|d| d.get_temp::<u8>(draft_id)).is_some();
+                if resp.changed() {
+                    ui.data_mut(|d| {
+                        d.insert_temp(draft_id, lim);
+                        d.insert_temp(idle_id, now);
+                    });
+                }
+                let last_change: f64 = ui.data(|d| d.get_temp(idle_id)).unwrap_or(now);
+                let idle = !resp.dragged() && now - last_change >= CHARGE_COMMIT_DELAY_S;
+                let committed = (has_draft || resp.changed())
+                    && (resp.drag_stopped() || resp.lost_focus() || idle);
                 if committed {
-                    ui.data_mut(|d| d.remove::<u8>(draft_id));
-                    cfg.charge_limit_pct = lim;
-                    let _ = tx.send(WorkerCommand::SetChargeLimit(lim));
-                } else if resp.dragged() {
-                    ui.data_mut(|d| d.insert_temp(draft_id, lim));
+                    ui.data_mut(|d| {
+                        d.remove::<u8>(draft_id);
+                        d.remove::<f64>(idle_id);
+                    });
+                    if lim != applied_lim {
+                        cfg.charge_limit_pct = lim;
+                        let _ = tx.send(WorkerCommand::SetChargeLimit(lim));
+                    }
+                } else if has_draft || resp.changed() {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
                 }
             });
             ui.add_space(8.0);

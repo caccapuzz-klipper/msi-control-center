@@ -27,7 +27,7 @@ Copy-Item "target_dist\release\msi-control-gui.exe" "$portDir\"
 Copy-Item "target_dist\release\msi-control-cli.exe" "$portDir\"
 Copy-Item "installer\deps\LpcACPIEC.bin" "$portDir\assets\"
 Copy-Item "installer\deps\PawnIO_setup.exe" "$portDir\"
-Compress-Archive -Path "$portDir\*" -DestinationPath "dist\MSI-Control-Center-Portable-v0.1.0.zip" -Force
+Compress-Archive -Path "$portDir\*" -DestinationPath "dist\MSI-Control-Center-Portable-v0.1.1.zip" -Force
 Remove-Item $portDir -Recurse -Force
 
 Write-Host "=== 3. Inno Setup Compiler ==="

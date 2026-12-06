@@ -1,7 +1,7 @@
 use crate::theme::Palette;
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2};
 use msi_ec_core::config::{RgbConfig, RgbEffect};
-use msi_ec_core::modules::rgb_hid::thermal_color_rgb;
+use msi_ec_core::modules::rgb_hid::{effect_cycle_secs, thermal_color_rgb};
 use std::f32::consts::TAU;
 
 struct KeyDef {
@@ -86,15 +86,18 @@ fn lerp_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
 
 fn live_zone_colors(rgb: &RgbConfig, cpu_temp_c: u8, time_s: f64) -> [[u8; 3]; 4] {
     let scale = rgb.brightness.min(100) as f32 / 100.0;
-    let speed_hz = 0.25 + (rgb.speed.clamp(1, 100) as f32 / 100.0) * 1.45;
-    let t = (time_s as f32) * speed_hz;
+    // Stessa durata di ciclo inviata all'MCU della tastiera, così anteprima e LED restano in sync.
+    // `t` = numero di cicli trascorsi (la parte frazionaria è la posizione nel ciclo).
+    let cycle_s = effect_cycle_secs(rgb.speed) as f64;
+    let t = (time_s / cycle_s).rem_euclid(1.0) as f32;
 
     let raw = match rgb.effect {
         RgbEffect::Off => [[0, 0, 0]; 4],
         RgbEffect::Static => rgb.zones,
         RgbEffect::ThermalReactive => [thermal_color_rgb(cpu_temp_c); 4],
         RgbEffect::Breathing => {
-            let phase = 0.5 + 0.5 * (t * TAU).sin();
+            // Come i keyframe inviati alla tastiera: zona 1 → zona 2 (a metà ciclo) → zona 1.
+            let phase = 0.5 - 0.5 * (t * TAU).cos();
             let c = lerp_rgb(rgb.zones[0], rgb.zones[1], phase);
             let pulse = 0.25 + 0.75 * phase;
             let scaled = [

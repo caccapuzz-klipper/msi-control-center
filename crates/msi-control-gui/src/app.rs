@@ -324,15 +324,22 @@ impl MsiControlApp {
             q.push_back(v);
         };
         let s = &st.snapshot;
-        push_cap(&mut self.cpu_hist, s.cpu_temp_c as f32);
+        // Prima della prima lettura EC valida i valori sono 0: non vanno nei grafici.
+        let skip_zero = |v: f32| s.ec_stale && v == 0.0;
+        let mut push_ec = |q: &mut VecDeque<f32>, v: f32| {
+            if !skip_zero(v) {
+                push_cap(q, v);
+            }
+        };
+        push_ec(&mut self.cpu_hist, s.cpu_temp_c as f32);
         let gt = if s.gpu_temp_c > 0 {
             s.gpu_temp_c as f32
         } else {
             s.gpu_extra.as_ref().map(|g| g.temp_c as f32).unwrap_or(0.0)
         };
         push_cap(&mut self.gpu_hist, gt);
-        push_cap(&mut self.rpm_cpu_hist, s.fan_rpms.first().copied().unwrap_or(0) as f32);
-        push_cap(&mut self.rpm_gpu_hist, s.fan_rpms.get(1).copied().unwrap_or(0) as f32);
+        push_ec(&mut self.rpm_cpu_hist, s.fan_rpms.first().copied().unwrap_or(0) as f32);
+        push_ec(&mut self.rpm_gpu_hist, s.fan_rpms.get(1).copied().unwrap_or(0) as f32);
     }
 }
 
@@ -379,6 +386,7 @@ impl eframe::App for MsiControlApp {
             || st_snapshot.active_cpu_profile_override.is_some()
             || st_snapshot.active_gpu_profile_override.is_some()
             || st_snapshot.perf_mode_override.is_some()
+            || st_snapshot.backend_override.is_some()
         {
             if let Some(hud_ov) = st_snapshot.auto_hud_override {
                 self.cfg.hud.visible = hud_ov;
@@ -392,11 +400,15 @@ impl eframe::App for MsiControlApp {
             if let Some(pm) = st_snapshot.perf_mode_override {
                 self.cfg.perf_mode = pm;
             }
+            if let Some(kind) = st_snapshot.backend_override {
+                self.cfg.backend = kind;
+            }
             if let Ok(mut w) = self.shared.write() {
                 w.auto_hud_override = None;
                 w.active_cpu_profile_override = None;
                 w.active_gpu_profile_override = None;
                 w.perf_mode_override = None;
+                w.backend_override = None;
             }
         }
         self.disable_cb_on_exit

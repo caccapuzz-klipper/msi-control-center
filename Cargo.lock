@@ -2440,7 +2440,7 @@ dependencies = [
 
 [[package]]
 name = "msi-control-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "msi-ec-core",
@@ -2448,7 +2448,7 @@ dependencies = [
 
 [[package]]
 name = "msi-control-gui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "eframe",
@@ -2464,7 +2464,7 @@ dependencies = [
 
 [[package]]
 name = "msi-ec-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "directories",

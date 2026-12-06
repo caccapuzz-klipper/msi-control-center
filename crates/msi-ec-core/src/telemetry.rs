@@ -49,7 +49,32 @@ pub struct TelemetryAggregator {
     ema_cpu_temp: Option<f32>,
     ema_gpu_temp: Option<f32>,
     slow_cache: Option<SlowEcCache>,
+    /// Ultimi valori EC letti con successo: usati quando una lettura fallisce, invece di zeri.
+    last_slow: SlowEcCache,
+    last_fast: LastFastEc,
     last_os_cpu_temp: Option<(std::time::Instant, u8)>,
+}
+
+#[derive(Clone, Default)]
+struct LastFastEc {
+    cpu_fan_speed_pct: u8,
+    gpu_fan_speed_pct: u8,
+    fan_rpms: Vec<i32>,
+    cooler_boost: bool,
+}
+
+/// Valore letto, o l'ultimo valido se la lettura fallisce (segnalandolo in `stale`).
+fn keep_last<T: Clone>(read: crate::error::Result<T>, last: &mut T, stale: &mut bool) -> T {
+    match read {
+        Ok(v) => {
+            *last = v.clone();
+            v
+        }
+        Err(_) => {
+            *stale = true;
+            last.clone()
+        }
+    }
 }
 
 impl TelemetryAggregator {
@@ -65,8 +90,16 @@ impl TelemetryAggregator {
             ema_cpu_temp: None,
             ema_gpu_temp: None,
             slow_cache: None,
+            last_slow: SlowEcCache::default(),
+            last_fast: LastFastEc::default(),
             last_os_cpu_temp: None,
         }
+    }
+
+    /// Stato del Cooler Boost appena scritto con successo: diventa l'ultimo valore noto, così una
+    /// lettura fallita subito dopo non riporta il pulsante allo stato precedente.
+    pub fn note_cooler_boost(&mut self, on: bool) {
+        self.last_fast.cooler_boost = on;
     }
 
     /// Invalida la cache dei registri lenti così il tick successivo rilegge subito PerfMode/FanMode/ChargeLimit.
@@ -187,7 +220,11 @@ impl TelemetryAggregator {
         smooth_temps: bool,
         gpu_extra: Option<&GpuTelemetry>,
     ) -> TelemetrySnapshot {
-        let raw_cpu = ctrl.get_temp(false).unwrap_or(0);
+        let mut stale = false;
+        let raw_cpu = ctrl.get_temp(false).unwrap_or_else(|_| {
+            stale = true;
+            0
+        });
         let cpu_temp_raw_c = if raw_cpu > 115 { 0 } else { raw_cpu };
         let cpu_temp_c = smooth_temp_sample(&mut self.ema_cpu_temp, cpu_temp_raw_c, smooth_temps);
 
@@ -206,31 +243,49 @@ impl TelemetryAggregator {
             0
         };
 
-        let cpu_fan_speed_pct = ctrl.get_fan_speed_pct(false).unwrap_or(0);
+        let last = &mut self.last_fast;
+        let cpu_fan_speed_pct = keep_last(ctrl.get_fan_speed_pct(false), &mut last.cpu_fan_speed_pct, &mut stale);
         let gpu_fan_speed_pct = if ctrl.spec.has_dgpu_fan {
-            ctrl.get_fan_speed_pct(true).unwrap_or(0)
+            keep_last(ctrl.get_fan_speed_pct(true), &mut last.gpu_fan_speed_pct, &mut stale)
         } else {
             0
         };
-        let fan_rpms = ctrl.get_fan_rpms().unwrap_or_default();
-        let cooler_boost = ctrl.get_cooler_boost().unwrap_or(false);
+        let fan_rpms = keep_last(ctrl.get_fan_rpms(), &mut last.fan_rpms, &mut stale);
+        let cooler_boost = keep_last(ctrl.get_cooler_boost(), &mut last.cooler_boost, &mut stale);
 
         // I registri di stato lenti vengono letti SOLO su richiesta (avvio / dopo scrittura EC),
         // mai in polling periodico!
         let slow = if let Some(ref cached) = self.slow_cache {
             cached.clone()
         } else {
-            let (webcam_enabled, webcam_locked) = ctrl.get_webcam_state().unwrap_or((None, None));
+            // Una lettura fallita tiene l'ultimo valore valido e non finisce in cache:
+            // il tick successivo riprova invece di ricordare "sconosciuto" fino alla prossima scrittura.
+            let mut slow_stale = false;
+            let last = &mut self.last_slow;
+            let (webcam_enabled, webcam_locked) = keep_last(
+                ctrl.get_webcam_state(),
+                &mut (last.webcam_enabled, last.webcam_locked),
+                &mut slow_stale,
+            );
             let s = SlowEcCache {
-                perf_mode: ctrl.get_perf_mode().unwrap_or(None),
-                fan_mode: ctrl.get_fan_mode().unwrap_or(None),
-                charge_limit_pct: ctrl.get_charge_limit().unwrap_or(None),
-                fn_win_swapped: ctrl.get_fn_win_swap().unwrap_or(None),
+                perf_mode: keep_last(ctrl.get_perf_mode(), &mut last.perf_mode, &mut slow_stale),
+                fan_mode: keep_last(ctrl.get_fan_mode(), &mut last.fan_mode, &mut slow_stale),
+                charge_limit_pct: keep_last(ctrl.get_charge_limit(), &mut last.charge_limit_pct, &mut slow_stale),
+                fn_win_swapped: keep_last(ctrl.get_fn_win_swap(), &mut last.fn_win_swapped, &mut slow_stale),
                 webcam_enabled,
                 webcam_locked,
-                kbd_backlight_level: ctrl.get_mono_kbd_backlight().unwrap_or(None),
+                kbd_backlight_level: keep_last(
+                    ctrl.get_mono_kbd_backlight(),
+                    &mut last.kbd_backlight_level,
+                    &mut slow_stale,
+                ),
             };
-            self.slow_cache = Some(s.clone());
+            *last = s.clone();
+            if slow_stale {
+                stale = true;
+            } else {
+                self.slow_cache = Some(s.clone());
+            }
             s
         };
         let battery = poll_battery_info();
@@ -252,6 +307,7 @@ impl TelemetryAggregator {
             webcam_enabled: slow.webcam_enabled,
             webcam_locked: slow.webcam_locked,
             kbd_backlight_level: slow.kbd_backlight_level,
+            ec_stale: stale,
             thermal_throttling_risk,
             battery,
             ..Default::default()

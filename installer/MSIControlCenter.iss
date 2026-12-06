@@ -1,5 +1,5 @@
 #define MyAppName "MSI Control Center"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "0.1.1"
 #define MyAppPublisher "Marco"
 #define MyAppExeName "msi-control-gui.exe"
 

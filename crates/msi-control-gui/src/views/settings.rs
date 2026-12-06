@@ -141,24 +141,39 @@ pub fn draw_settings(
                 BackendKind::Wmi2,
                 BackendKind::Mock,
             ] {
-                if segmented_button(ui, cfg.backend == kind, &kind.to_string(), p.cyan, p).clicked()
-                    && cfg.backend != kind
-                {
-                    state.pending_backend = Some(kind);
+                let resp = segmented_button(ui, cfg.backend == kind, &kind.to_string(), p.cyan, p);
+                let resp = if cfg.backend == kind {
+                    resp.on_hover_text("Clicca per riprovare ad aprire il driver (es. dopo aver installato PawnIO).")
+                } else {
+                    resp
+                };
+                if resp.clicked() {
+                    if cfg.backend == kind {
+                        // Stesso backend: nessun cambio, solo un nuovo tentativo di apertura del driver.
+                        let _ = tx.send(WorkerCommand::SwitchBackend {
+                            kind,
+                            read_only: cfg.read_only_mode,
+                        });
+                    } else {
+                        state.pending_backend = Some(kind);
+                    }
                 }
             }
         });
         if let Some(kind) = state.pending_backend {
             let body = if kind == BackendKind::Mock {
                 "Passando alla Simulazione l'app smette di leggere e scrivere l'EC reale: ventole e scenari torneranno gestiti dal firmware.".to_string()
+            } else if kind == BackendKind::Auto {
+                "Auto prova nell'ordine PawnIO, WinRing0 e WMI2; se nessuno è disponibile usa la Simulazione.".to_string()
             } else {
                 format!(
-                    "Il driver di accesso all'EC verrà cambiato in {kind}. Se il driver non è installato o non è compatibile, l'app passerà in Simulazione."
+                    "Il driver di accesso all'EC verrà cambiato in {kind}. Se il driver non è installato o non è compatibile il cambio non avviene: resta attivo il backend attuale e l'errore compare in alto."
                 )
             };
             match confirm_dialog(ui.ctx(), "switch_backend", "Cambiare backend EC?", &body, "Cambia backend", p) {
                 Some(true) => {
-                    cfg.backend = kind;
+                    // `cfg.backend` viene aggiornato solo quando il worker conferma il cambio
+                    // (`backend_override`), così un driver mancante non finisce nel config.
                     let _ = tx.send(WorkerCommand::SwitchBackend {
                         kind,
                         read_only: cfg.read_only_mode,
